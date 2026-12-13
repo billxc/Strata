@@ -110,9 +110,9 @@ bool Window::pc_setup(int C) {
             if (!std::getenv("STRATA_PROMPT_DN")) { b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4; }
         }
     }
-    // the .strata experts on the matrix units (q4m_mm.metal): the ragged-tile plan of v6, tiles gate/up 16,32,4 and down 32,32,4 (Q4M_PF_MM=0: the pair kernels;
-    // Q4M_PF_MS = the group size 2..4; Q4M_PF_GU / Q4M_PF_DN = TN,TK,SG)
-    if (sx_on_ && b.k4 && !(std::getenv("Q4M_PF_MM") && std::string(std::getenv("Q4M_PF_MM")) == "0")) {
+    // the .strata experts on the matrix units (q4m_mm.metal): the ragged-tile plan of v6, tiles gate/up 16,32,4 and down 32,32,4 (Q4M_PF_MM=0: fall back to sxsg / pair kernels;
+    // Q4M_PF_MS = the group size 2..4; Q4M_PF_GU / Q4M_PF_DN = TN,TK,SG).  M5 (b.k4) decodes weights directly into register cooperative tensors; M1-M4 stages them in threadgroup half memory.
+    if (sx_on_ && !(std::getenv("Q4M_PF_MM") && std::string(std::getenv("Q4M_PF_MM")) == "0")) {
         b.sxmm = true; b.v3e = true; b.v6 = true;
         {   // hi/lo activations: on by default for Balanced (its golden KL is +9.2 % hi only, +8.1 % hi/lo; the band is +-10 %), off elsewhere (+20 % of the expert time, no gain there); Q4M_PF_HL=0/1 forces
             const auto ti = f_.meta_str.find("qwen4exp.strata_tier");
@@ -125,9 +125,10 @@ bool Window::pc_setup(int C) {
         b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4;
         if (const char* e = std::getenv("Q4M_PF_GU")) std::sscanf(e, "%d,%d,%d", &b.gu3[1], &b.gu3[2], &b.gu3[3]);
         if (const char* e = std::getenv("Q4M_PF_DN")) std::sscanf(e, "%d,%d,%d", &b.dn3[1], &b.dn3[2], &b.dn3[3]);
-        if (lmm_ < 0) {   // the only library of the .strata chain that holds an MPP kernel: compiled here, behind b.k4 (macOS 26, the M5 layout), never on a Mac without MPP
+        if (lmm_ < 0) {   // compiled in pc_setup only (macOS 26+ MPP prompt chain, never on pre-26 Macs)
             const strata_metal::MslLib L = strata_metal::lib_q4m_mm();
-            lmm_ = cx_->compile(L.files, L.prelude);
+            const std::string prelude = b.k4 ? L.prelude : (L.prelude + "#define Q4M_THREADGROUP_WEIGHTS 1\n");
+            lmm_ = cx_->compile(L.files, prelude);
         }
     } else if (sx_on_) {
         // Apple M1-M4 (!b.k4): simdgroup_half8x8 matrix-unit prompt kernels in lsx_ (q4m_moe.metal, no MPP dependency).
@@ -214,7 +215,8 @@ bool Window::pc_setup(int C) {
     // b.meta's gate/up and down grids are mm_scan's to write, one layer's worth per layer, from the plan (pc_chunk):
     // the v2 tile is the layer's quant type's, so one grid for the whole chunk cannot be right (src/moe_tiles.h)
     std::fprintf(stderr, "strata metal: prompt kernels (mac-kern's prompt chain) for chunks of %d rows, %s, ready in %.0f ms\n",
-                 C, b.k4 ? "matrix-unit register operands (COOP_K4)" : "the older expert / attention kernels (no M5 layout)",
+                 C, b.k4 ? "matrix-unit register operands (COOP_K4)"
+                         : (b.sxmm ? "matrix-unit threadgroup-staged weights" : "the older expert / attention kernels (no M5 layout)"),
                  now_ms() - t0);
     return true;
 }

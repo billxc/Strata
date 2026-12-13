@@ -30,9 +30,57 @@ static inline void qm_w8(device const uchar* row, int k, threadgroup const uint*
     b = half4(qm_q4<CODE>(pl, j + 16, tab) * eff);
 }
 
+// Weight staging mode for matmul2d's right-hand operand:
+//   0 (default, Apple M5 / COOP_K4): decode S_K weights directly into the register cooperative tensor.
+//   1 (Apple M1-M4 without COOP_K4): decode each TN x TK weight tile into threadgroup half memory so
+//                                    matmul2d can load it in any hardware register layout.
+#ifndef Q4M_THREADGROUP_WEIGHTS
+#define Q4M_THREADGROUP_WEIGHTS 0
+#endif
+
+#if Q4M_THREADGROUP_WEIGHTS
+// Cooperatively decode one TN x TK weight tile into row-major threadgroup half[TN][TK].
+template <int CODE, int TN, int TK>
+static inline void qm_stage_weights(device const uchar* w0, int rowb, int k0, threadgroup half* dst, threadgroup const uint* tab, ushort lane) {
+    constexpr int KBLK = TK >> 5;
+    for (int idx = lane; idx < TN * KBLK * 4; idx += 32) {
+        const int grp = idx >> 2;
+        const int n = grp / KBLK;
+        const int kb = grp - n * KBLK;
+        const int ks = kb * 32 + ((idx & 3) << 2);
+        half4 a, b;
+        qm_w8<CODE>(w0 + (ulong)n * rowb, k0 + ks, tab, a, b);
+        *(threadgroup half4*)(dst + n * TK + ks)      = a;
+        *(threadgroup half4*)(dst + n * TK + ks + 16) = b;
+    }
+}
+
+template <int TN, int TK>
+union QmGuScratch {
+    // Weight staging (during K-loop) and output epilogue (after K-loop) never overlap, so they share memory.
+    float ot[16 * TN];
+    half w[2 * TN * TK];
+};
+
+template <int TN, int TK>
+struct QmDnScratch {
+    half w[TN * TK];
+};
+#else
+template <int TN, int TK>
+struct QmGuScratch {
+    float ot[16 * TN];
+};
+
+template <int TN, int TK>
+struct QmDnScratch {
+    half unused[1];
+};
+#endif
+
 template <int CODE, int MS, int TN, int TK, int SG>
 static inline void qm_gu_body(device const uchar* body, device const half* XS, device float* GU, int nsub, int row0, int n0, int n_embd, int n_ff, int hl,
-                              threadgroup const uint* tab, threadgroup float* ot, ushort lane) {
+                              threadgroup const uint* tab, threadgroup QmGuScratch<TN, TK>& scratch, ushort lane) {
     constexpr int TM = 16;
     const int rowb = (n_embd >> 8) * sk_sb_bytes(CODE);
     device const uchar* g0 = body + 2 * n_ff + (ulong)n0 * rowb;          // gate rows (after the S_xd header), up rows n_ff further
@@ -42,8 +90,15 @@ static inline void qm_gu_body(device const uchar* body, device const half* XS, d
     matmul2d<desc, execution_simdgroup> op;
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half*)XS, dextents<int32_t, 2>(n_embd, 1 << 30));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tXl((device half*)XS + (ulong)hl * n_embd, dextents<int32_t, 2>(n_embd, 1 << 30));   // hl > 0: the fp16 residual of the rows, hl rows further
+#if Q4M_THREADGROUP_WEIGHTS
+    threadgroup half* tgg = scratch.w;
+    threadgroup half* tgu = scratch.w + TN * TK;
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> rg(tgg, dextents<int32_t, 2>(TK, TN));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> ru(tgu, dextents<int32_t, 2>(TK, TN));
+#else
     auto rg = op.template get_right_input_cooperative_tensor<half, half, float>();
     auto ru = op.template get_right_input_cooperative_tensor<half, half, float>();
+#endif
     auto tA = tX.template slice<TK, TM>(0, row0);
 #define QM_DST op.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tA)>, __tensor_ops_detail::__remove_addrspace_t<decltype(rg)>, float>()
     auto accg0 = QM_DST; auto accu0 = QM_DST;
@@ -59,6 +114,11 @@ static inline void qm_gu_body(device const uchar* body, device const half* XS, d
             if (MS > 3) { accg3[i] = 0.0f; accu3[i] = 0.0f; }
         }
     for (int k0 = 0; k0 < n_embd; k0 += TK) {
+#if Q4M_THREADGROUP_WEIGHTS
+        qm_stage_weights<CODE, TN, TK>(g0, rowb, k0, tgg, tab, lane);
+        qm_stage_weights<CODE, TN, TK>(u0, rowb, k0, tgu, tab, lane);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#else
         const uint16_t half_cap = rg.get_capacity() / 2;
 #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < half_cap; i += 4) {
@@ -73,6 +133,7 @@ static inline void qm_gu_body(device const uchar* body, device const half* XS, d
             rg[j] = wg2.x; rg[j + 1] = wg2.y; rg[j + 2] = wg2.z; rg[j + 3] = wg2.w;
             ru[j] = wu2.x; ru[j + 1] = wu2.y; ru[j + 2] = wu2.z; ru[j + 3] = wu2.w;
         }
+#endif
 #define QM_RUN2(OFF, AG, AU) { tA = tX.template slice<TK, TM>(k0, row0 + OFF); op.run(tA, rg, AG); op.run(tA, ru, AU); \
         if (hl) { tA = tXl.template slice<TK, TM>(k0, row0 + OFF); op.run(tA, rg, AG); op.run(tA, ru, AU); } }
         QM_RUN2(0, accg0, accu0)
@@ -80,7 +141,11 @@ static inline void qm_gu_body(device const uchar* body, device const half* XS, d
         if (MS > 2 && nsub > 2) QM_RUN2(32, accg2, accu2)
         if (MS > 3 && nsub > 3) QM_RUN2(48, accg3, accu3)
 #undef QM_RUN2
+#if Q4M_THREADGROUP_WEIGHTS
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     }
+    threadgroup float* ot = scratch.ot;
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(ot, dextents<int32_t, 2>(TN, TM));
 #define QM_OUT(S, AG, AU) \
     if (MS > S && nsub > S) { \
@@ -106,7 +171,7 @@ kernel void q4m_mm_gu(device const uchar* sec4 [[buffer(0)]], device const SxDes
                       device float* GU [[buffer(3)]], device const int2* tiles [[buffer(4)]], constant QmArgs& a [[buffer(5)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup float ot[SG][16 * TN];
+    threadgroup QmGuScratch<TN, TK> scratch[SG];
     threadgroup uint tab[QM_TAB];
     qm_load_tab(tab, tid, SG * 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -115,14 +180,14 @@ kernel void q4m_mm_gu(device const uchar* sec4 [[buffer(0)]], device const SxDes
     const SxDesc d = desc[a.layer_base + e];
     device const uchar* body = sec4 + d.off;
     switch (d.gu_code) {
-        case 1: qm_gu_body<1, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
-        case 2: qm_gu_body<2, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
-        case 3: qm_gu_body<3, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
-        case 4: qm_gu_body<4, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
-        case 5: qm_gu_body<5, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
-        case 6: qm_gu_body<6, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
-        case 7: qm_gu_body<7, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
-        default: qm_gu_body<8, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, ot[sg], lane); break;
+        case 1: qm_gu_body<1, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 2: qm_gu_body<2, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 3: qm_gu_body<3, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 4: qm_gu_body<4, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 5: qm_gu_body<5, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 6: qm_gu_body<6, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 7: qm_gu_body<7, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        default: qm_gu_body<8, MS, TN, TK, SG>(body, XS, GU, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
     }
 }
 
@@ -155,7 +220,7 @@ kernel void q4m_mm_gather(device const float* x [[buffer(0)]], device const int*
 
 template <int CODE, int MS, int TN, int TK, int SG>
 static inline void qm_dn_body(device const uchar* w0, device const half* HS, device float* YE, int nsub, int row0, int n0, int n_embd, int n_ff, int hl,
-                              threadgroup const uint* tab) {
+                              threadgroup const uint* tab, threadgroup QmDnScratch<TN, TK>& scratch, ushort lane) {
     constexpr int TM = 16;
     const int rowb = (n_ff >> 8) * sk_sb_bytes(CODE);
     w0 += (ulong)n0 * rowb;
@@ -163,7 +228,12 @@ static inline void qm_dn_body(device const uchar* w0, device const half* HS, dev
     matmul2d<desc, execution_simdgroup> op;
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tH((device half*)HS, dextents<int32_t, 2>(n_ff, 1 << 30));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tHl((device half*)HS + (ulong)hl * n_ff, dextents<int32_t, 2>(n_ff, 1 << 30));
+#if Q4M_THREADGROUP_WEIGHTS
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> rw(scratch.w, dextents<int32_t, 2>(TK, TN));
+#else
+    (void)scratch; (void)lane;
     auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+#endif
     auto tA = tH.template slice<TK, TM>(0, row0);
 #define QM_DST op.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tA)>, __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>()
     auto acc0 = QM_DST; auto acc1 = QM_DST; auto acc2 = QM_DST; auto acc3 = QM_DST;
@@ -176,6 +246,10 @@ static inline void qm_dn_body(device const uchar* w0, device const half* HS, dev
             if (MS > 3) acc3[i] = 0.0f;
         }
     for (int k0 = 0; k0 < n_ff; k0 += TK) {
+#if Q4M_THREADGROUP_WEIGHTS
+        qm_stage_weights<CODE, TN, TK>(w0, rowb, k0, scratch.w, tab, lane);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#else
         const uint16_t half_cap = rw.get_capacity() / 2;
 #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < half_cap; i += 4) {
@@ -186,6 +260,7 @@ static inline void qm_dn_body(device const uchar* w0, device const half* HS, dev
             const uint16_t j = i + half_cap;
             rw[j] = w2.x; rw[j + 1] = w2.y; rw[j + 2] = w2.z; rw[j + 3] = w2.w;
         }
+#endif
 #define QM_RUN1(OFF, AC) { tA = tH.template slice<TK, TM>(k0, row0 + OFF); op.run(tA, rw, AC); \
         if (hl) { tA = tHl.template slice<TK, TM>(k0, row0 + OFF); op.run(tA, rw, AC); } }
         QM_RUN1(0, acc0)
@@ -193,6 +268,9 @@ static inline void qm_dn_body(device const uchar* w0, device const half* HS, dev
         if (MS > 2 && nsub > 2) QM_RUN1(32, acc2)
         if (MS > 3 && nsub > 3) QM_RUN1(48, acc3)
 #undef QM_RUN1
+#if Q4M_THREADGROUP_WEIGHTS
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     }
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(YE, dextents<int32_t, 2>(n_embd, 1 << 30));
     acc0.store(tY.slice(n0, row0));
@@ -205,7 +283,8 @@ template <int MS, int TN, int TK, int SG>
 kernel void q4m_mm_dn(device const uchar* sec4 [[buffer(0)]], device const SxDesc* desc [[buffer(1)]], device const half* HS [[buffer(2)]],
                       device float* YE [[buffer(3)]], device const int2* tiles [[buffer(4)]], constant QmArgs& a [[buffer(5)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-                      ushort tid [[thread_index_in_threadgroup]]) {
+                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup QmDnScratch<TN, TK> scratch[SG];
     threadgroup uint tab[QM_TAB];
     qm_load_tab(tab, tid, SG * 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -214,14 +293,14 @@ kernel void q4m_mm_dn(device const uchar* sec4 [[buffer(0)]], device const SxDes
     const SxDesc d = desc[a.layer_base + e];
     device const uchar* w0 = sec4 + d.off + (ulong)d.dn_off;
     switch (d.dn_code) {
-        case 1: qm_dn_body<1, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
-        case 2: qm_dn_body<2, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
-        case 3: qm_dn_body<3, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
-        case 4: qm_dn_body<4, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
-        case 5: qm_dn_body<5, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
-        case 6: qm_dn_body<6, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
-        case 7: qm_dn_body<7, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
-        default: qm_dn_body<8, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab); break;
+        case 1: qm_dn_body<1, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 2: qm_dn_body<2, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 3: qm_dn_body<3, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 4: qm_dn_body<4, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 5: qm_dn_body<5, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 6: qm_dn_body<6, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        case 7: qm_dn_body<7, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
+        default: qm_dn_body<8, MS, TN, TK, SG>(w0, HS, YE, nsub, row0, n0, a.n_embd, a.n_ff, a.hl, tab, scratch[sg], lane); break;
     }
 }
 
