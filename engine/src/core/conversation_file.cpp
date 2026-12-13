@@ -758,6 +758,26 @@ struct In {
         b.resize((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
+    std::vector<uint8_t> sink_buf;
+    bool buffer_to_sink(const SessionKvSink& sink, size_t part) {
+        uint64_t n = 0;
+        const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
+        if (!count(n, 1, limit)) return false;
+        if (n == 0) return true;
+        const size_t want = (size_t) std::min<uint64_t>(n, size_t(1) << 20);
+        if (sink_buf.size() < want) sink_buf.resize(want);
+        for (size_t off = 0; off < n;) {
+            const size_t c = (size_t) std::min<uint64_t>(sink_buf.size(), n - off);
+            if (!raw(sink_buf.data(), c)) return false;
+            std::string why;
+            if (!sink.write || !sink.write(kv_layer, part, off, sink_buf.data(), c, why)) {
+                kind = SessionError::io;
+                return fail(why.empty() ? "K/V sink write failed" : why);
+            }
+            off += c;
+        }
+        return true;
+    }
 };
 
 bool get_checkpoint(In& in, ConversationCheckpoint& c) {
@@ -771,7 +791,7 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
-bool get_payload(In& in, SavedConversation& s) {
+bool get_payload(In& in, SavedConversation& s, const SessionKvSink* sink = nullptr) {
     for (auto& g : s.geometry) if (!in.i64(g)) return false;
     // checked before any state array is read: a file of another geometry allocates nothing
     if (in.limits.geometry && *in.limits.geometry != s.geometry)
@@ -790,16 +810,28 @@ bool get_payload(In& in, SavedConversation& s) {
     s.checkpoints.resize((size_t) n);
     for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
     if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
-    s.kv.resize((size_t) n);
-    for (auto& k : s.kv) {
-        in.kv_layer = (size_t) (&k - s.kv.data());
+    s.kv.resize(sink ? 0 : (size_t) n);
+    for (size_t layer = 0; layer < (size_t) n; ++layer) {
+        in.kv_layer = layer;
         int64_t format = 0;
+        ConversationKv tmp;
+        ConversationKv& k = sink ? tmp : s.kv[layer];
         if (!in.i64(format) || !in.i64(k.cells) || !in.i64(k.heads) || !in.i64(k.head_dim) ||
             !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
         if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
         k.format = (int) format;
-        if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
-            !in.buffer(k.pooled, 4)) return false;
+        if (sink) {
+            std::string why;
+            if (!sink->begin || !sink->begin(layer, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim, why)) {
+                in.kind = SessionError::invalid;
+                return in.fail(why.empty() ? "K/V sink rejected layer layout" : why);
+            }
+            for (size_t p = 0; p < 5; ++p)
+                if (!in.buffer_to_sink(*sink, p)) return false;
+        } else {
+            if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
+                !in.buffer(k.pooled, 4)) return false;
+        }
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
@@ -1247,7 +1279,8 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
 
 namespace {
 bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
-               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+               const SessionKvSink* sink, size_t& bytes, std::string& error,
+               const SessionReadLimits& limits, SessionStatus& st) {
     error.clear();
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
@@ -1288,7 +1321,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 std::to_string(kHeader + payload + kTrailer) + ")";
         return false;
     }
-    if (limits.admit) {
+    if (limits.admit && !sink) {
         std::string why;
         if (!limits.admit(session_read_peak_bytes(size), why)) {
             st.error = SessionError::memory;
@@ -1298,7 +1331,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
-    if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
+    if (!get_payload(in, parsed, sink)) { st.error = in.kind; return false; }
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
     uint8_t t[kTrailer];
     if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "session file: trailer read error: " + f.error(); return false; }
@@ -1311,21 +1344,32 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     st.error = SessionError::none;
     return true;
 }
+
+bool read_guarded(const std::string& path, const SessionFileIdentity& id, SavedConversation& out,
+                  const SessionKvSink* sink, size_t& bytes, std::string& error,
+                  const SessionReadLimits& limits, SessionStatus* status) {
+    SessionStatus st;
+    bool ok = false;
+    try {
+        ok = read_impl(path, id, out, sink, bytes, error, limits, st);
+    } catch (const std::bad_alloc&) {
+        error = "session file: out of memory while reading " + path;
+        st.error = SessionError::memory;
+    }
+    if (status) *status = st;
+    return ok;
+}
 } // namespace
 
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus* status) {
-    SessionStatus st;
-    bool ok = false;
-    try {
-        ok = read_impl(path, id, image, bytes, error, limits, st);
-    } catch (const std::bad_alloc&) {
-        error = "session file: out of memory while reading " + path;
-        st.error = SessionError::memory;
-        ok = false;
-    }
-    if (status) *status = st;
-    return ok;
+    return read_guarded(path, id, image, nullptr, bytes, error, limits, status);
+}
+
+bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& meta,
+                       const SessionKvSink& sink, size_t& bytes, std::string& error,
+                       const SessionReadLimits& limits, SessionStatus* status) {
+    return read_guarded(path, id, meta, &sink, bytes, error, limits, status);
 }
 
 } // namespace strata::core

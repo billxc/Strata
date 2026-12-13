@@ -239,5 +239,12 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);
+// Builds a streaming SessionKvSink that writes K/V bytes straight into `session` (and optional `draft`) in place.
+bool conversation_snapshot_sink(SessionKvSink& sink, const SessionState& session, const ModelGeometry& g,
+                                const QsaState* draft, std::string& error);
+bool conversation_kv_sink_layer(const QsaState& st, const ModelGeometry& g, bool index, int format, int64_t cells,
+                                int64_t heads, int64_t head_dim, int64_t page_size, int64_t pooled_rows, int64_t idx_dim,
+                                std::array<void*, 5>& dst, std::array<size_t, 5>& sizes, std::string& error);
+bool conversation_kv_sink_write(void* dst, size_t offset, const void* src, size_t n, std::string& error);
 
 } // namespace strata::core

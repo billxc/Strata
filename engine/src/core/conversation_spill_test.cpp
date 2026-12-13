@@ -412,6 +412,71 @@ int main() {
         }
         sp.close();
     }
+    {   // Streaming direct SSD spill: put_streamed -> take_serial_streamed round-trip + XXH64 corruption rejection
+        const fs::path sroot = fs::temp_directory_path() / ("strata-spill-stream-" + std::to_string(std::random_device{}()));
+        fs::remove_all(sroot, ec);
+        const SessionFileIdentity id{0x55aa, 9};
+        ConversationSpill sp;
+        std::string err;
+        check(sp.open(sroot, uint64_t(8) << 20, err, nullptr, &id) && sp.persistent(), "open persistent stream tier");
+        SavedConversation meta;
+        meta.live.ids = {10, 20, 30, 40};
+        meta.live.gdn = {1, 2, 3, 4};
+        meta.cvec = true;
+        std::vector<uint8_t> k_src(65536), v_src(65536);
+        for (size_t i = 0; i < k_src.size(); ++i) { k_src[i] = (uint8_t) (i * 13 + 7); v_src[i] = (uint8_t) (i * 29 + 3); }
+        SessionKvSource src;
+        src.format = 1; src.cells = 4; src.heads = 2; src.head_dim = 64; src.page_size = 0; src.pooled_rows = 0; src.idx_dim = 0;
+        src.sizes = {k_src.size(), v_src.size(), 0, 0, 0};
+        src.read = [&](size_t part, size_t off, void* dst, size_t n) {
+            const auto& buf = part == 0 ? k_src : v_src;
+            if (part > 1 || off + n > buf.size()) return false;
+            std::memcpy(dst, buf.data() + off, n);
+            return true;
+        };
+        src.error = [] { return std::string("bad read"); };
+        uint64_t serial = 0;
+        size_t written = 0;
+        check(sp.put_streamed(meta, {src}, meta.bytes() + k_src.size() + v_src.size(), id, err, &serial, &written) &&
+              serial > 0 && written > k_src.size() + v_src.size(), "put_streamed writes session");
+        check(sp.parked_prefix_tokens({10, 20, 30, 40, 50}, {}, true) == 4 &&
+              sp.parked_prefix_tokens({10, 20, 30, 40}, {}, false) == 0, "parked_prefix_tokens matches prefix and steering");
+
+        std::vector<uint8_t> k_dst(k_src.size()), v_dst(v_src.size());
+        SessionKvSink sink;
+        sink.begin = [&](size_t layer, int fmt, int64_t cells, int64_t heads, int64_t hd, int64_t, int64_t, int64_t, std::string&) {
+            return layer == 0 && fmt == 1 && cells == 4 && heads == 2 && hd == 64;
+        };
+        sink.write = [&](size_t layer, size_t part, size_t off, const void* p, size_t n, std::string&) {
+            auto& buf = part == 0 ? k_dst : v_dst;
+            if (layer != 0 || part > 1 || off + n > buf.size()) return false;
+            std::memcpy(buf.data() + off, p, n);
+            return true;
+        };
+        SavedConversation back;
+        check(sp.take_serial_streamed(serial, id, {}, back, sink, err) && back.kv.empty() &&
+              back.live.ids == meta.live.ids && back.live.gdn == meta.live.gdn && k_dst == k_src && v_dst == v_src,
+              "take_serial_streamed restores exact K/V and metadata with empty host kv");
+
+        // Flip a payload byte on disk: XXH64 must reject it and drop the corrupted entry without overwriting meta_out
+        const auto ent = sp.find(serial);
+        check(ent.has_value(), "persistent entry stays listed after streamed read");
+        if (ent) {
+            std::fstream f(ent->file, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekg(128);
+            char b = 0;
+            f.read(&b, 1);
+            b ^= 0x5a;
+            f.seekp(128);
+            f.write(&b, 1);
+        }
+        SavedConversation untouched;
+        untouched.live.ids = {99};
+        check(!sp.take_serial_streamed(serial, id, {}, untouched, sink, err) && untouched.live.ids == std::vector<int32_t>({99}) &&
+              !sp.find(serial), "corrupted file fails XXH64, keeps meta_out untouched, and drops entry");
+        sp.close();
+        fs::remove_all(sroot, ec);
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

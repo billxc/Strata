@@ -42642,6 +42642,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DIRECT_SPILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15368,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-13",
+   "since": "",
+   "last_commit": "",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal",
+   "note": "Metal unified-memory zero-copy streaming SSD conversation spill and direct restore (bypasses host RAM K/V copy).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_F16",
    "backends": [
     "metal"

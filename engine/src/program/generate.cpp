@@ -15363,6 +15363,15 @@ int main(int argc, char** argv) {
         // freed (spill_reclaim), or reused as it is when the next request wants it (the restore below).  The RAM gate's own
         // evictions wait for the writer, so the memory they free shows up in the reading.
         std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
+#if defined(STRATA_GPU_METAL)
+        const bool direct_spill = spill.enabled() && stages.empty() && spill_id.has_value() &&
+                                  std::getenv("STRATA_METAL_DIRECT_SPILL") != nullptr &&
+                                  std::string(std::getenv("STRATA_METAL_DIRECT_SPILL")) != "0";
+#else
+        const bool direct_spill = false;
+#endif
+        if (direct_spill)
+            std::fprintf(stderr, "strata serve: conversation cache: Metal unified-memory direct SSD spill ON (zero host K/V copy)\n");
         if (spill.enabled()) {
             spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "evicted from RAM, written in the background"); },
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
@@ -15473,6 +15482,38 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens, below the %lld "
                                      "minimum; parked=%zu)\n",
                              src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
+                return true;
+            }
+            if (direct_spill && spill_id) {
+                const auto t0 = Clock::now();
+                try {
+#ifdef STRATA_WITH_LOOP
+                    const strata::core::ConversationView dview{src.ids, src.imgs, src.checks, src.cvec, src.loop_key};
+#else
+                    const strata::core::ConversationView dview{src.ids, src.imgs, src.checks, src.cvec};
+#endif
+                    strata::core::SavedConversation meta;
+                    std::vector<strata::core::SessionKvSource> sources;
+                    std::string why;
+                    if (!strata::core::conversation_snapshot_sources(meta, sources, dview, src.session, g, src.draft0, why)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: direct-spill capture failed (%s)\n", why.c_str());
+                        return true;
+                    }
+                    uint64_t est = (uint64_t) meta.bytes();
+                    for (const auto& s : sources) for (size_t sz : s.sizes) est += (uint64_t) sz;
+                    size_t written = 0;
+                    if (spill.put_streamed(meta, sources, est, *spill_id, why, nullptr, &written)) {
+                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                        { std::lock_guard<std::mutex> lk(spill_cost_mu); spill_cost.saw_write(written, ms); }
+                        std::fprintf(stderr, "strata serve: conversation cache: direct-spilled %zu tokens%s to SSD in %.1f ms (%zu MiB, 0 MiB KV RAM copy); on SSD %zu, %llu MiB\n",
+                                     src.ids.size(), src.what.c_str(), ms, written >> 20,
+                                     spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                    } else {
+                        std::fprintf(stderr, "strata serve: conversation cache: direct-spill to SSD skipped (%s)\n", why.c_str());
+                    }
+                } catch (const std::bad_alloc&) {
+                    std::fprintf(stderr, "strata serve: conversation cache: direct-spill out of memory\n");
+                }
                 return true;
             }
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
@@ -21440,6 +21481,7 @@ int main(int argc, char** argv) {
             // every RAM entry is read back (the session RESTORE's limits and RAM check); one that does not read back is dropped
             // and the RAM tier's choice stands.  Never borrowed from (it comes back whole).
             bool from_ssd = false;
+            struct DirectSsd { uint64_t serial = 0; size_t tokens = 0; uint64_t bytes = 0; } direct_ssd;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
@@ -21488,6 +21530,12 @@ int main(int argc, char** argv) {
 #endif
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
+                    if (direct_spill) {
+                        direct_ssd = {sp.serial, sp_entry->live.ids.size(), sp_entry->bytes};
+                        taken = sp;
+                        from_ssd = true;
+                        slot_source = -1;
+                    } else {
                     const auto t0 = Clock::now();
                     const size_t sp_tokens = sp_entry->live.ids.size();
                     const uint64_t sp_bytes = sp_entry->bytes;
@@ -21527,6 +21575,7 @@ int main(int argc, char** argv) {
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
                                              "(%s); the prompt is read again\n", sp_tokens, why.c_str());
+                    }
                     }
                 }
             }
@@ -21628,7 +21677,7 @@ int main(int argc, char** argv) {
             // this request's path that the next park drops as superseded (reply_branch.hpp).  A real switch (another
             // conversation, a parked one coming back, a batch slot, a borrow, another cvec) parks as before.
             bool reply_replaced = false;
-            if (!from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
+            if (!from_live && !incoming && !direct_ssd.serial && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
 #ifdef STRATA_WITH_LOOP
                 want_cvec == cvec_cached && want_loop_key == loop_key_cached && resume > 0) {
 #else
@@ -21653,9 +21702,11 @@ int main(int argc, char** argv) {
             // turn to drop it again.  0 (the default) parks every turn, as before.
             const size_t park_held = o.conversation_cache_park_gain > 0
 #ifdef STRATA_WITH_LOOP
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached)
+                                         ? std::max(conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached),
+                                                    direct_spill ? spill.parked_prefix_tokens(live, live_imgs, cvec_cached, loop_key_cached) : (size_t) 0)
 #else
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
+                                         ? std::max(conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached),
+                                                    direct_spill ? spill.parked_prefix_tokens(live, live_imgs, cvec_cached) : (size_t) 0)
 #endif
                                          : 0;
             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
@@ -21668,7 +21719,7 @@ int main(int argc, char** argv) {
             // reads every stage's image and the rewind below restores each stage's checkpoint either way, as for
             // pin_sibling (4.6 s at 900K on two RTX 3090s).
             const bool rewind_skip =
-                o.conversation_cache_rewind_keep > 0 && !from_live && resume > 0 && live_ok && !incoming && !borrow &&
+                o.conversation_cache_rewind_keep > 0 && !from_live && resume > 0 && live_ok && !incoming && !direct_ssd.serial && !borrow &&
                 slot_source < 0 && lent_slot < 0 && req_imgs.empty() &&
                 strata::program::conv_cache::rewind_keep(live.data(), (int64_t) live.size(), ids.data(), resume,
                                                          o.conversation_cache_rewind_keep);
@@ -21814,7 +21865,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
+            } else if ((!from_live || incoming || direct_ssd.serial || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
                        !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -22025,6 +22076,43 @@ int main(int argc, char** argv) {
                              (long long) resume, from_live ? "live" : "checkpoint",
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
+            }
+            if (direct_ssd.serial) {
+                const auto t0 = Clock::now();
+                std::string why;
+                strata::core::SavedConversation meta;
+                strata::core::SessionReadLimits limits;
+                strata::core::SessionKvSink sink;
+                const bool ok = strata::core::conversation_session_read_limits(
+                                    limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                                    (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
+                                strata::core::conversation_snapshot_sink(sink, ss, g, use_mtp ? &mtp.kv_state() : nullptr, why) &&
+                                spill.take_serial_streamed(direct_ssd.serial, *spill_id, limits, meta, sink, why) &&
+                                strata::core::conversation_checkpoint_restore(meta.live, ss, g, why) &&
+                                cudaDeviceSynchronize() == cudaSuccess;
+                if (ok) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    { std::lock_guard<std::mutex> lk(spill_cost_mu); spill_cost.saw_read(direct_ssd.bytes, ms); }
+                    live = std::move(meta.live.ids);
+                    live_imgs = std::move(meta.live.imgs);
+                    checks = std::move(meta.checkpoints);
+                    cvec_cached = meta.cvec;
+#ifdef STRATA_WITH_LOOP
+                    loop_key_cached = meta.loop_key;
+#endif
+                    resume = taken.tokens;
+                    from_live = taken.live;
+                    lent_slot = -1;
+                    std::fprintf(stderr, "strata serve: conversation cache: direct-restored %lld/%zu tokens (%s) from SSD in %.1f ms (%llu MiB, 0 MiB KV RAM copy); on SSD %zu, %llu MiB\n",
+                                 (long long) resume, direct_ssd.tokens, from_live ? "live" : "checkpoint", ms,
+                                 (unsigned long long) (direct_ssd.bytes >> 20),
+                                 spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                } else {
+                    std::fprintf(stderr, "strata serve: conversation cache: direct-restore from SSD failed (%s); rereading prompt\n",
+                                 why.empty() ? "device sync failed" : why.c_str());
+                    live.clear(); live_imgs.clear(); checks.clear();
+                    resume = 0; from_live = false;
+                }
             }
 #ifdef STRATA_WITH_LOOP
             if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {

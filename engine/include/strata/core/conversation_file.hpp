@@ -241,9 +241,18 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
 // Full validation (a regular file with one link, size, header, identity, bounded parse, payload hash) before `image`
 // is replaced.  The file is opened without following a symbolic link (or a reparse point) at its name, and the checks
 // are made on the opened handle.  On failure `image` is unchanged and `status->error` says what kind of failure.
+// Symmetric streaming consumer for session_file_read: avoids allocating a full host K/V copy on unified memory.
+struct SessionKvSink {
+    std::function<bool(size_t layer, int format, int64_t cells, int64_t heads, int64_t head_dim, int64_t page_size,
+                       int64_t pooled_rows, int64_t idx_dim, std::string& error)> begin;
+    std::function<bool(size_t layer, size_t part, size_t offset, const void* src, size_t n, std::string& error)> write;
+};
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
+bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& meta,
+                       const SessionKvSink& sink, size_t& bytes, std::string& error,
+                       const SessionReadLimits& limits = {}, SessionStatus* status = nullptr);
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
