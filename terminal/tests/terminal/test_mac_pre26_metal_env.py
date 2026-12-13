@@ -227,11 +227,12 @@ class EngineReading(unittest.TestCase):
         self.assertIn('if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;', (self.metal / "tests" / "coop_probe.h").read_text(encoding="utf-8"))
         self.assertEqual(len(re.findall(r"\bm5_layout\(\)", window)), 3)   # the definition and the two decode callers
         self.assertEqual(len(re.findall(r"[^:\w]coop_k4\(", chain + window)), 3)   # b.k4 in pc_setup, the declaration, m5_layout
-        # (4) the .strata experts of a chunk on the matrix units (q4m_mm.metal, an MPP kernel): its library is compiled in pc_setup only, inside the
-        # b.k4 block (the M5 layout needs macOS 26), and nowhere else; the other .strata chunk kernels (q4m_unrot_f16) are in a library without MPP
+        # (4) the .strata experts of a chunk on the matrix units (q4m_mm.metal, an MPP kernel): its library is compiled in pc_setup only
+        # (macOS 26+ prompt chain, behind STRATA_METAL_PROMPT=window on pre-26 Macs), and nowhere else; q4m_unrot_f16 stays in a library without MPP
         self.assertEqual(len(re.findall(r"lib_q4m_mm\(", chain + window)), 1)
         i = chain.index("lib_q4m_mm()")
-        self.assertIn("sx_on_ && b.k4", chain[max(0, i - 2500):i])
+        self.assertIn("bool Window::pc_setup(", chain[:i])
+        self.assertIn("if (sx_on_", chain[max(0, i - 2500):i])
         self.assertNotIn("q4m_mm.metal", "\n".join(ln.split("//")[0] for ln in (chain + window).splitlines()))
         self.assertNotIn("MetalPerformancePrimitives", (self.metal / "kernels" / "q4m_moe.metal").read_text(encoding="utf-8"))
         # (5) the emulation the proof of all this runs on: STRATA_METAL_EMULATE_PRE26=1 makes the compile of any library that includes MPP fail
