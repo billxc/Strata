@@ -1021,6 +1021,37 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     return true;
 }
 
+bool conversation_kv_sink_layer(const QsaState& st, const ModelGeometry& g, bool index, int format, int64_t cells,
+                                int64_t heads, int64_t head_dim, int64_t page_size, int64_t pooled_rows, int64_t idx_dim,
+                                std::array<void*, 5>& dst, std::array<size_t, 5>& sizes, std::string& error) {
+    if (st.kv_mode != 0) { error = "direct K/V sink requires resident kv_mode=0"; return false; }
+    if (cells < 0 || cells > st.max_cells || heads != g.n_head_kv || head_dim != g.head_dim || idx_dim != g.idx_key_dim) {
+        error = "K/V geometry mismatch in direct sink";
+        return false;
+    }
+    Layout l{};
+    if (!layout(st, g, cells, index, l, error) || !valid(st, l, cells, error)) return false;
+    if (format != l.format || cells != l.cells || page_size != l.page_size ||
+        pooled_rows < 0 || pooled_rows > (index ? st.idx_pooled_rows : 0)) {
+        error = "K/V layout mismatch in direct sink";
+        return false;
+    }
+    size_t pooled_bytes = 0;
+    if (!conversation_detail::product(pooled_bytes, {(uint64_t) pooled_rows, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+        error = "pooled byte count overflow in direct sink";
+        return false;
+    }
+    dst = pools(st);
+    sizes = {l.data, l.value_data, l.scales, l.value_scales, pooled_bytes};
+    for (size_t i = 0; i < 5; ++i)
+        if (sizes[i] > 0 && !dst[i]) { error = "missing destination K/V buffer in direct sink"; return false; }
+    return true;
+}
+
+bool conversation_kv_sink_write(void* dst, size_t offset, const void* src, size_t n, std::string& error) {
+    return n == 0 || transfer(static_cast<uint8_t*>(dst) + offset, src, n, error);
+}
+
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     conversation_park_join();

@@ -757,6 +757,34 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     return true;
 }
 
+bool conversation_snapshot_sink(SessionKvSink& sink, const SessionState& ss, const ModelGeometry& g,
+                                const QsaState* draft, std::string& error) {
+    conversation_checkpoint_join(nullptr);
+    conversation_park_join();
+    if (!sync(error)) return false;
+    const size_t layers = owned_qsa(ss), total = layers + (draft ? 1 : 0);
+    struct LayerDst { std::array<void*, 5> dst{}; std::array<size_t, 5> sizes{}; bool ready = false; };
+    auto state = std::make_shared<std::vector<LayerDst>>(total);
+    sink.begin = [&ss, g, draft, layers, total, state](size_t layer, int format, int64_t cells, int64_t heads,
+                                                       int64_t head_dim, int64_t page_size, int64_t pooled_rows,
+                                                       int64_t idx_dim, std::string& err) -> bool {
+        if (layer >= total) { err = "unexpected K/V layer index"; return false; }
+        const bool index = layer < layers;
+        auto& ld = (*state)[layer];
+        if (!conversation_kv_sink_layer(index ? owned(ss, layer) : *draft, g, index, format, cells, heads, head_dim,
+                                        page_size, pooled_rows, idx_dim, ld.dst, ld.sizes, err)) return false;
+        ld.ready = true;
+        return true;
+    };
+    sink.write = [total, state](size_t layer, size_t part, size_t offset, const void* src, size_t n, std::string& err) -> bool {
+        if (layer >= total || part >= 5 || !(*state)[layer].ready) { err = "K/V sink layer not initialized"; return false; }
+        const auto& ld = (*state)[layer];
+        if (offset > ld.sizes[part] || n > ld.sizes[part] - offset) { err = "K/V sink write out of range"; return false; }
+        return conversation_kv_sink_write(ld.dst[part], offset, src, n, err);
+    };
+    return true;
+}
+
 bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& ss, const ModelGeometry& g,
                                       const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
                                       std::string& error) {
